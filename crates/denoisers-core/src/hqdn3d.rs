@@ -5,7 +5,8 @@
 
 const LUT_BITS: usize = 4;
 const LUT_HALF: usize = 256 * (1 << LUT_BITS); // 4096
-const LUT_LEN: usize = LUT_HALF * 2; // 8192
+const LUT_LEN: usize = LUT_HALF * 2; // 8192 (power of two for mask-based bounds-free lookup)
+const LUT_MASK: usize = LUT_LEN - 1;
 const SCALE_SHIFT: usize = 8; // 8-bit sample -> 16-bit internal fixed point
 const DIFF_SHIFT: usize = SCALE_SHIFT - LUT_BITS; // 4
 
@@ -73,20 +74,23 @@ pub fn precalc_coefs(dist25: f64) -> Vec<i16> {
     ct
 }
 
-#[inline]
-fn lowpass_mul(prev: i32, cur: i32, coef: &[i16]) -> i32 {
+#[inline(always)]
+fn lowpass_mul(prev: i32, cur: i32, coef: &[i16; LUT_LEN]) -> i32 {
+    // prev and cur are in [0, 255 << 8], so d is in [-4080, 4080] and
+    // d + LUT_HALF is always in [16, 8176], strictly inside [0, LUT_LEN).
+    // Bitwise masking lets LLVM elide bounds checks completely without unsafe.
     let d = (prev - cur) >> DIFF_SHIFT;
-    let idx = (d + LUT_HALF as i32).clamp(0, (LUT_LEN - 1) as i32) as usize;
+    let idx = (d.wrapping_add(LUT_HALF as i32) as usize) & LUT_MASK;
     cur + coef[idx] as i32
 }
 
 /// Stateful 3D spatial-temporal `hqdn3d` filter holding persistent frame buffers.
 #[derive(Debug, Clone)]
 pub struct Hqdn3dFilter {
-    spatial_luma: Vec<i16>,
-    spatial_chroma: Vec<i16>,
-    temporal_luma: Vec<i16>,
-    temporal_chroma: Vec<i16>,
+    spatial_luma: Box<[i16; LUT_LEN]>,
+    spatial_chroma: Box<[i16; LUT_LEN]>,
+    temporal_luma: Box<[i16; LUT_LEN]>,
+    temporal_chroma: Box<[i16; LUT_LEN]>,
     prev_luma: Vec<i32>,
     prev_chroma: Vec<i32>,
     line_luma: Vec<i32>,
@@ -95,14 +99,21 @@ pub struct Hqdn3dFilter {
     chroma_dims: (usize, usize),
 }
 
+fn boxed_lut(dist25: f64) -> Box<[i16; LUT_LEN]> {
+    let v = precalc_coefs(dist25);
+    v.into_boxed_slice()
+        .try_into()
+        .expect("precalc_coefs always returns LUT_LEN entries")
+}
+
 impl Hqdn3dFilter {
     /// Create a new filter instance and precompute all 4 lookup tables.
     pub fn new(params: Hqdn3dParams) -> Self {
         Self {
-            spatial_luma: precalc_coefs(params.luma_spatial),
-            spatial_chroma: precalc_coefs(params.chroma_spatial),
-            temporal_luma: precalc_coefs(params.luma_tmp),
-            temporal_chroma: precalc_coefs(params.chroma_tmp),
+            spatial_luma: boxed_lut(params.luma_spatial),
+            spatial_chroma: boxed_lut(params.chroma_spatial),
+            temporal_luma: boxed_lut(params.luma_tmp),
+            temporal_chroma: boxed_lut(params.chroma_tmp),
             prev_luma: Vec::new(),
             prev_chroma: Vec::new(),
             line_luma: Vec::new(),
@@ -143,15 +154,15 @@ impl Hqdn3dFilter {
 
         let (spatial, temporal, prev, line, dims) = match kind {
             PlaneKind::Luma => (
-                &self.spatial_luma,
-                &self.temporal_luma,
+                &*self.spatial_luma,
+                &*self.temporal_luma,
                 &mut self.prev_luma,
                 &mut self.line_luma,
                 &mut self.luma_dims,
             ),
             PlaneKind::Chroma => (
-                &self.spatial_chroma,
-                &self.temporal_chroma,
+                &*self.spatial_chroma,
+                &*self.temporal_chroma,
                 &mut self.prev_chroma,
                 &mut self.line_chroma,
                 &mut self.chroma_dims,
@@ -167,27 +178,95 @@ impl Hqdn3dFilter {
             line.resize(width, 0);
         }
 
-        for y in 0..height {
-            let row = y * width;
-            let mut pixel_ant = (src[row] as i32) << SCALE_SHIFT;
-            for (x, line_slot) in line.iter_mut().enumerate().take(width) {
-                let idx = row + x;
-                let cur = (src[idx] as i32) << SCALE_SHIFT;
-                pixel_ant = lowpass_mul(pixel_ant, cur, spatial);
-                let mut filtered = pixel_ant;
+        let round = 1 << (SCALE_SHIFT - 1);
+        let src_plane = &src[..len];
+        let dst_plane = &mut dst[..len];
+        let prev_plane = &mut prev[..len];
+        let line_buf = &mut line[..width];
 
-                if y > 0 {
-                    filtered = lowpass_mul(*line_slot, filtered, spatial);
+        if first_frame {
+            // Row 0 has no vertical history.
+            {
+                let src_row = &src_plane[..width];
+                let dst_row = &mut dst_plane[..width];
+                let prev_row = &mut prev_plane[..width];
+                let mut pixel_ant = (src_row[0] as i32) << SCALE_SHIFT;
+                for (((&s, d), p), l) in src_row
+                    .iter()
+                    .zip(dst_row.iter_mut())
+                    .zip(prev_row.iter_mut())
+                    .zip(line_buf.iter_mut())
+                {
+                    let cur = (s as i32) << SCALE_SHIFT;
+                    pixel_ant = lowpass_mul(pixel_ant, cur, spatial);
+                    *l = pixel_ant;
+                    *p = pixel_ant;
+                    *d = ((pixel_ant + round) >> SCALE_SHIFT).clamp(0, 255) as u8;
                 }
-                *line_slot = filtered;
-
-                let out = if first_frame {
-                    filtered
-                } else {
-                    lowpass_mul(prev[idx], filtered, temporal)
-                };
-                prev[idx] = out;
-                dst[idx] = ((out + (1 << (SCALE_SHIFT - 1))) >> SCALE_SHIFT).clamp(0, 255) as u8;
+            }
+            // Remaining rows use vertical + horizontal spatial IIR only.
+            for y in 1..height {
+                let row = y * width;
+                let src_row = &src_plane[row..row + width];
+                let dst_row = &mut dst_plane[row..row + width];
+                let prev_row = &mut prev_plane[row..row + width];
+                let mut pixel_ant = (src_row[0] as i32) << SCALE_SHIFT;
+                for (((&s, d), p), l) in src_row
+                    .iter()
+                    .zip(dst_row.iter_mut())
+                    .zip(prev_row.iter_mut())
+                    .zip(line_buf.iter_mut())
+                {
+                    let cur = (s as i32) << SCALE_SHIFT;
+                    pixel_ant = lowpass_mul(pixel_ant, cur, spatial);
+                    let filtered = lowpass_mul(*l, pixel_ant, spatial);
+                    *l = filtered;
+                    *p = filtered;
+                    *d = ((filtered + round) >> SCALE_SHIFT).clamp(0, 255) as u8;
+                }
+            }
+        } else {
+            // Row 0: horizontal spatial + temporal.
+            {
+                let src_row = &src_plane[..width];
+                let dst_row = &mut dst_plane[..width];
+                let prev_row = &mut prev_plane[..width];
+                let mut pixel_ant = (src_row[0] as i32) << SCALE_SHIFT;
+                for (((&s, d), p), l) in src_row
+                    .iter()
+                    .zip(dst_row.iter_mut())
+                    .zip(prev_row.iter_mut())
+                    .zip(line_buf.iter_mut())
+                {
+                    let cur = (s as i32) << SCALE_SHIFT;
+                    pixel_ant = lowpass_mul(pixel_ant, cur, spatial);
+                    *l = pixel_ant;
+                    let out = lowpass_mul(*p, pixel_ant, temporal);
+                    *p = out;
+                    *d = ((out + round) >> SCALE_SHIFT).clamp(0, 255) as u8;
+                }
+            }
+            // Steady state: full 3D spatial-temporal IIR with zero branches in inner loop.
+            for y in 1..height {
+                let row = y * width;
+                let src_row = &src_plane[row..row + width];
+                let dst_row = &mut dst_plane[row..row + width];
+                let prev_row = &mut prev_plane[row..row + width];
+                let mut pixel_ant = (src_row[0] as i32) << SCALE_SHIFT;
+                for (((&s, d), p), l) in src_row
+                    .iter()
+                    .zip(dst_row.iter_mut())
+                    .zip(prev_row.iter_mut())
+                    .zip(line_buf.iter_mut())
+                {
+                    let cur = (s as i32) << SCALE_SHIFT;
+                    pixel_ant = lowpass_mul(pixel_ant, cur, spatial);
+                    let filtered = lowpass_mul(*l, pixel_ant, spatial);
+                    *l = filtered;
+                    let out = lowpass_mul(*p, filtered, temporal);
+                    *p = out;
+                    *d = ((out + round) >> SCALE_SHIFT).clamp(0, 255) as u8;
+                }
             }
         }
 

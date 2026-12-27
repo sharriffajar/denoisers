@@ -1,7 +1,10 @@
 //! Lightweight block-matching 2D/3D shrink helper laying the foundation for BM3D.
 //!
-//! Provides 8x8 block matching, separable orthonormal DCT-II / IDCT-II,
-//! and 1D Walsh-Hadamard collaborative hard-thresholding along the group axis.
+//! Provides 8x8 block matching, separable orthonormal DCT-II / IDCT-II with precomputed
+//! basis tables (zero runtime trigonometry), and 1D Walsh-Hadamard collaborative
+//! hard-thresholding along the group axis.
+
+use std::sync::OnceLock;
 
 /// Configuration for the lightweight BM3D foundation pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,19 +39,82 @@ pub struct BlockMatch {
 const BLOCK_SIDE: usize = 8;
 const BLOCK_AREA: usize = BLOCK_SIDE * BLOCK_SIDE;
 
+fn dct_basis() -> &'static [[f32; 8]; 8] {
+    static BASIS: OnceLock<[[f32; 8]; 8]> = OnceLock::new();
+    BASIS.get_or_init(|| {
+        let scale0 = (1.0_f64 / 8.0).sqrt();
+        let scalek = (2.0_f64 / 8.0).sqrt();
+        let mut m = [[0.0f32; 8]; 8];
+        for (k, row) in m.iter_mut().enumerate() {
+            let s = if k == 0 { scale0 } else { scalek };
+            for (n, slot) in row.iter_mut().enumerate() {
+                let angle = std::f64::consts::PI * ((2 * n + 1) * k) as f64 / 16.0;
+                *slot = (s * angle.cos()) as f32;
+            }
+        }
+        m
+    })
+}
+
 /// Compute the squared distance between two 8x8 blocks in `plane`.
-#[inline]
+#[inline(always)]
 fn block_ssd_8x8(plane: &[u8], width: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
     let mut sum = 0u64;
     for dy in 0..BLOCK_SIDE {
         let r0 = (y0 + dy) * width + x0;
         let r1 = (y1 + dy) * width + x1;
-        for dx in 0..BLOCK_SIDE {
-            let d = plane[r0 + dx] as i64 - plane[r1 + dx] as i64;
+        let s0 = &plane[r0..r0 + BLOCK_SIDE];
+        let s1 = &plane[r1..r1 + BLOCK_SIDE];
+        for (&a, &b) in s0.iter().zip(s1.iter()) {
+            let d = a as i32 - b as i32;
             sum += (d * d) as u64;
         }
     }
     sum
+}
+
+/// Find the most similar 8x8 blocks within `params.search_radius` of `(ref_x, ref_y)`
+/// using a caller-owned scratch vector to avoid per-block allocations.
+fn find_similar_blocks_into(
+    plane: &[u8],
+    width: usize,
+    height: usize,
+    ref_x: usize,
+    ref_y: usize,
+    params: Bm3dParams,
+    matches: &mut Vec<BlockMatch>,
+) {
+    matches.clear();
+    if width < BLOCK_SIDE || height < BLOCK_SIDE || plane.len() < width * height {
+        return;
+    }
+    let max_x = width - BLOCK_SIDE;
+    let max_y = height - BLOCK_SIDE;
+    let rx = ref_x.min(max_x);
+    let ry = ref_y.min(max_y);
+
+    let x_start = rx.saturating_sub(params.search_radius);
+    let x_end = (rx + params.search_radius).min(max_x);
+    let y_start = ry.saturating_sub(params.search_radius);
+    let y_end = (ry + params.search_radius).min(max_y);
+
+    for y in y_start..=y_end {
+        for x in x_start..=x_end {
+            let dist = if x == rx && y == ry {
+                0
+            } else {
+                block_ssd_8x8(plane, width, rx, ry, x, y)
+            };
+            matches.push(BlockMatch { x, y, dist });
+        }
+    }
+
+    let k = params.max_matches.max(1);
+    if matches.len() > k {
+        matches.select_nth_unstable_by_key(k - 1, |m| (m.dist, m.y, m.x));
+        matches.truncate(k);
+    }
+    matches.sort_unstable_by_key(|m| (m.dist, m.y, m.x));
 }
 
 /// Find the most similar 8x8 blocks within `params.search_radius` of `(ref_x, ref_y)`.
@@ -63,72 +129,42 @@ pub fn find_similar_blocks(
     ref_y: usize,
     params: Bm3dParams,
 ) -> Vec<BlockMatch> {
-    if width < BLOCK_SIDE || height < BLOCK_SIDE || plane.len() < width * height {
-        return Vec::new();
-    }
-    let max_x = width - BLOCK_SIDE;
-    let max_y = height - BLOCK_SIDE;
-    let rx = ref_x.min(max_x);
-    let ry = ref_y.min(max_y);
-
-    let x_start = rx.saturating_sub(params.search_radius);
-    let x_end = (rx + params.search_radius).min(max_x);
-    let y_start = ry.saturating_sub(params.search_radius);
-    let y_end = (ry + params.search_radius).min(max_y);
-
     let mut matches = Vec::new();
-    for y in y_start..=y_end {
-        for x in x_start..=x_end {
-            let dist = if x == rx && y == ry {
-                0
-            } else {
-                block_ssd_8x8(plane, width, rx, ry, x, y)
-            };
-            matches.push(BlockMatch { x, y, dist });
-        }
-    }
-
-    matches.sort_by_key(|m| (m.dist, m.y, m.x));
-    matches.truncate(params.max_matches.max(1));
+    find_similar_blocks_into(plane, width, height, ref_x, ref_y, params, &mut matches);
     matches
 }
 
-/// Forward 8-point orthonormal DCT-II.
-#[inline]
-fn dct8_1d(input: &[f32; 8], output: &mut [f32; 8]) {
-    let scale0 = (1.0_f64 / 8.0).sqrt();
-    let scalek = (2.0_f64 / 8.0).sqrt();
-    for (k, slot) in output.iter_mut().enumerate() {
-        let mut sum = 0.0_f64;
-        for (n, &val) in input.iter().enumerate() {
-            let angle = std::f64::consts::PI * ((2 * n + 1) * k) as f64 / 16.0;
-            sum += val as f64 * angle.cos();
+/// Forward 8-point orthonormal DCT-II using the precomputed basis matrix.
+#[inline(always)]
+fn dct8_1d(input: &[f32; 8], output: &mut [f32; 8], basis: &[[f32; 8]; 8]) {
+    for (out, row) in output.iter_mut().zip(basis.iter()) {
+        let mut sum = 0.0f32;
+        for (&v, &c) in input.iter().zip(row.iter()) {
+            sum += v * c;
         }
-        *slot = (sum * if k == 0 { scale0 } else { scalek }) as f32;
+        *out = sum;
     }
 }
 
-/// Inverse 8-point orthonormal DCT-II.
-#[inline]
-fn idct8_1d(input: &[f32; 8], output: &mut [f32; 8]) {
-    let scale0 = (1.0_f64 / 8.0).sqrt();
-    let scalek = (2.0_f64 / 8.0).sqrt();
-    for (n, slot) in output.iter_mut().enumerate() {
-        let mut sum = 0.0_f64;
-        for (k, &val) in input.iter().enumerate() {
-            let angle = std::f64::consts::PI * ((2 * n + 1) * k) as f64 / 16.0;
-            sum += val as f64 * (if k == 0 { scale0 } else { scalek }) * angle.cos();
+/// Inverse 8-point orthonormal DCT-II using the transposed precomputed basis matrix.
+#[inline(always)]
+fn idct8_1d(input: &[f32; 8], output: &mut [f32; 8], basis: &[[f32; 8]; 8]) {
+    for (n, out) in output.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for (&v, row) in input.iter().zip(basis.iter()) {
+            sum += v * row[n];
         }
-        *slot = sum as f32;
+        *out = sum;
     }
 }
 
 fn dct2d_8x8(block: &mut [f32; BLOCK_AREA]) {
+    let basis = dct_basis();
     let mut row_in = [0.0f32; 8];
     let mut row_out = [0.0f32; 8];
     for r in 0..8 {
         row_in.copy_from_slice(&block[r * 8..(r + 1) * 8]);
-        dct8_1d(&row_in, &mut row_out);
+        dct8_1d(&row_in, &mut row_out, basis);
         block[r * 8..(r + 1) * 8].copy_from_slice(&row_out);
     }
     let mut col_in = [0.0f32; 8];
@@ -137,7 +173,7 @@ fn dct2d_8x8(block: &mut [f32; BLOCK_AREA]) {
         for r in 0..8 {
             col_in[r] = block[r * 8 + c];
         }
-        dct8_1d(&col_in, &mut col_out);
+        dct8_1d(&col_in, &mut col_out, basis);
         for r in 0..8 {
             block[r * 8 + c] = col_out[r];
         }
@@ -145,13 +181,14 @@ fn dct2d_8x8(block: &mut [f32; BLOCK_AREA]) {
 }
 
 fn idct2d_8x8(block: &mut [f32; BLOCK_AREA]) {
+    let basis = dct_basis();
     let mut col_in = [0.0f32; 8];
     let mut col_out = [0.0f32; 8];
     for c in 0..8 {
         for r in 0..8 {
             col_in[r] = block[r * 8 + c];
         }
-        idct8_1d(&col_in, &mut col_out);
+        idct8_1d(&col_in, &mut col_out, basis);
         for r in 0..8 {
             block[r * 8 + c] = col_out[r];
         }
@@ -160,7 +197,7 @@ fn idct2d_8x8(block: &mut [f32; BLOCK_AREA]) {
     let mut row_out = [0.0f32; 8];
     for r in 0..8 {
         row_in.copy_from_slice(&block[r * 8..(r + 1) * 8]);
-        idct8_1d(&row_in, &mut row_out);
+        idct8_1d(&row_in, &mut row_out, basis);
         block[r * 8..(r + 1) * 8].copy_from_slice(&row_out);
     }
 }
@@ -274,6 +311,7 @@ pub fn bm3d_plane_u8(
     let mut accum = vec![0.0f32; len];
     let mut weight = vec![0.0f32; len];
     let mut group: Vec<[f32; BLOCK_AREA]> = Vec::new();
+    let mut matches: Vec<BlockMatch> = Vec::new();
 
     let max_x = width - BLOCK_SIDE;
     let max_y = height - BLOCK_SIDE;
@@ -289,8 +327,7 @@ pub fn bm3d_plane_u8(
 
     for &ry in &y_coords {
         for &rx in &x_coords {
-            let matches = find_similar_blocks(src, width, height, rx, ry, params);
-            // Keep largest power-of-two <= matches.len() for orthonormal WHT.
+            find_similar_blocks_into(src, width, height, rx, ry, params, &mut matches);
             let n = matches.len().next_power_of_two();
             let used = if n == matches.len() { n } else { n / 2 }.max(1);
             group.clear();
