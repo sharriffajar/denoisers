@@ -1,0 +1,13 @@
+[package]
+name = "denoisers-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "C ABI layer (libdenoisers.so.0) for denoisers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+denoisers-core.workspace = true

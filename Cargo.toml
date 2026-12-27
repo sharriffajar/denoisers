@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/denoisers",
+    "crates/denoisers-core",
+    "crates/denoisers-capi",
+    "crates/denoisers-diff-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.78"
+repository = "https://github.com/sharriffajar/denoisers"
+homepage = "https://nvm.web.id/denoisers/"
+keywords = ["denoise", "hqdn3d", "nlmeans", "bm3d", "wgpu"]
+categories = ["multimedia::video"]
+
+[workspace.dependencies]
+denoisers-core = { path = "crates/denoisers-core", version = "0.1.0" }
