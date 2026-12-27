@@ -3,6 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bm3d;
+pub mod hqdn3d;
+pub mod metrics;
+pub mod nlmeans;
+
+pub use bm3d::{bm3d_plane_u8, find_similar_blocks, hard_threshold_3d_group, BlockMatch, Bm3dParams};
+pub use hqdn3d::{hqdn3d_plane_u8, Hqdn3dFilter, Hqdn3dParams, PlaneKind};
+pub use metrics::{
+    add_deterministic_noise, mae_u8, mse_u8, noise_reduction_delta, psnr_u8, DenoiseMetrics,
+};
+pub use nlmeans::{nlmeans_plane_u8, NlmeansParams};
+
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

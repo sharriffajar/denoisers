@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "C ABI layer (libdenoisers.so.0) for denoisers"
 
 [lib]
+name = "denoisers"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

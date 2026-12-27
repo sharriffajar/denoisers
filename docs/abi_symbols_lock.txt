@@ -1,2 +1,9 @@
-# No local system library installed for prefix internal.
-# Add locked ABI symbols here once upstream reference is audited.
+# Locked C ABI symbols for libdenoisers.so.0
+denoisers_ctx_create
+denoisers_ctx_free
+denoisers_ctx_reset
+denoisers_hqdn3d_plane_u8
+denoisers_hqdn3d_u8
+denoisers_nlmeans_u8
+denoisers_psnr_u8
+denoisers_version

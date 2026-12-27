@@ -5,6 +5,7 @@ members = [
     "crates/denoisers-core",
     "crates/denoisers-capi",
     "crates/denoisers-diff-test",
+    "crates/denoisers-web",
 ]
 
 [workspace.package]

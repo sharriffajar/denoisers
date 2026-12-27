@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>denoisers Studio | Pure-Rust hqdn3d &amp; nlmeans</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">NVM LAB / FLT-DENOISE</div>
+        <h1>denoisers <span>WASM Studio</span></h1>
+      </div>
+      <div class="badge" id="statusBadge">Loading WASM...</div>
+    </header>
+
+    <section class="viewport-card">
+      <div class="stage" id="stage">
+        <canvas id="studioCanvas" width="320" height="200"></canvas>
+        <div class="divider" id="divider">
+          <div class="handle"></div>
+        </div>
+        <div class="label left">NOISY</div>
+        <div class="label right" id="rightLabel">DENOISED (hqdn3d)</div>
+      </div>
+      <div class="split-row">
+        <span>Split Position</span>
+        <input type="range" id="splitSlider" min="0" max="100" value="50" />
+        <span id="splitVal">50%</span>
+      </div>
+    </section>
+
+    <section class="controls-grid">
+      <div class="panel">
+        <h2>Filter</h2>
+        <div class="seg" role="group" aria-label="Denoiser filter">
+          <button type="button" class="active" data-mode="0">hqdn3d</button>
+          <button type="button" data-mode="1">nlmeans</button>
+        </div>
+
+        <label class="field">
+          <div class="field-head">
+            <span>Noise Sigma</span>
+            <strong id="noiseVal">12.0</strong>
+          </div>
+          <input type="range" id="noiseSlider" min="0" max="32" step="1" value="12" />
+        </label>
+
+        <label class="field">
+          <div class="field-head">
+            <span id="strengthLabel">Spatial Strength</span>
+            <strong id="strengthVal">18.0</strong>
+          </div>
+          <input type="range" id="strengthSlider" min="0" max="48" step="1" value="18" />
+        </label>
+      </div>
+
+      <div class="panel telemetry">
+        <h2>Live PSNR Telemetry</h2>
+        <div class="metrics">
+          <div class="metric">
+            <div class="k">Noisy PSNR</div>
+            <div class="v" id="noisyPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Denoised PSNR</div>
+            <div class="v accent" id="denoisedPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Gain</div>
+            <div class="v good" id="gainPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Compute Time</div>
+            <div class="v" id="computeMs">--</div>
+          </div>
+        </div>
+        <p class="note">
+          Pure-Rust <code>denoisers-core</code> compiled to zero-dependency
+          <code>wasm32-unknown-unknown</code>. Drag across the frame or use the slider
+          to compare noisy vs denoised output in real time.
+        </p>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

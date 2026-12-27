@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Run workspace unit & hardening tests
+        run: cargo test --workspace
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release libdenoisers.so.0
+        run: |
+          cargo build --release -p denoisers-capi
+          ln -sf libdenoisers.so target/release/libdenoisers.so.0
+
+      - name: Verify SONAME, locked symbols, and clean DT_NEEDED
+        run: |
+          readelf -d target/release/libdenoisers.so | grep -E 'SONAME|NEEDED'
+          diff -u <(grep '^denoisers_' docs/abi_symbols_lock.txt | sort) <(nm -D --defined-only target/release/libdenoisers.so | awk '{print $3}' | grep '^denoisers_' | sort)
+
+      - name: Differential parity against system FFmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          cargo run --release -p denoisers-diff-test
+
+      - name: Build WASM studio module
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p denoisers-web
+          cp target/wasm32-unknown-unknown/release/denoisers_web.wasm web/denoisers_web.wasm
+          ls -lh web/denoisers_web.wasm
